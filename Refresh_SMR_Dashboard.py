@@ -85,6 +85,7 @@ def next_month(month):
 
 
 def get_bytes(url):
+    print(f"Fetching {url}", flush=True)
     request = Request(url, headers={"User-Agent": "Mozilla/5.0 UnityInsights-SMR-Refresh"})
     with urlopen(request, timeout=70) as response:
         return response.read()
