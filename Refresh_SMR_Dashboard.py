@@ -3,9 +3,12 @@ r"""Refresh the standalone Unity Insights SMR dashboard with NHS England data.
 Put this script beside Structured_Medication_Reviews_Mockup.html and run:
     py .\Refresh_SMR_Dashboard.py
 
-Requires Python 3 and a connection to the NHS England website. The script
-downloads each missing month, checks the data, and saves the previous HTML
-before replacing it. A custom HTML path and --through YYYY-MM are optional.
+Requires Python 3. The script finds missing NHS England releases, checks the
+data, and saves the previous HTML before replacing it. To use direct download
+URLs or local release files, pass the source options with --through YYYY-MM.
+
+To export every practice and month from an existing dashboard, run:
+    py .\Refresh_SMR_Dashboard.py index.html --export-csv smr-data.csv
 """
 
 import argparse
@@ -84,9 +87,12 @@ def next_month(month):
     return date(month.year + (month.month == 12), 1 if month.month == 12 else month.month + 1, 1)
 
 
-def get_bytes(url):
-    print(f"Fetching {url}", flush=True)
-    request = Request(url, headers={"User-Agent": "Mozilla/5.0 UnityInsights-SMR-Refresh"})
+def get_bytes(source):
+    if not source.startswith("https://"):
+        print(f"Reading {source}", flush=True)
+        return Path(source).expanduser().read_bytes()
+    print(f"Fetching {source}", flush=True)
+    request = Request(source, headers={"User-Agent": "Mozilla/5.0 UnityInsights-SMR-Refresh"})
     with urlopen(request, timeout=70) as response:
         return response.read()
 
@@ -193,13 +199,20 @@ def appointment_rows(urls, month):
     return appointments, reviews, practice_names, mappings
 
 
-def fetch_month(month, icbs):
-    appt = resource_links(APPOINTMENTS, month, ("annex 1", "practice level", "csv"), {".zip"})
-    reg = resource_links(REGISTRATIONS, month, ("totals", "gp practice", "all persons"), {".zip", ".csv"})
-    if len(reg) != 1:
-        raise ValueError("Expected one all-person GP practice registration totals download.")
-    sizes = fetch_registrations(reg[0], month)
-    totals, reviews, names, mapping = appointment_rows(appt, month)
+def fetch_month(month, icbs, appointment_sources=None, registration_source=None):
+    if appointment_sources is None:
+        appointment_sources = resource_links(
+            APPOINTMENTS, month, ("annex 1", "practice level", "csv"), {".zip"}
+        )
+    if registration_source is None:
+        registration_sources = resource_links(
+            REGISTRATIONS, month, ("totals", "gp practice", "all persons"), {".zip", ".csv"}
+        )
+        if len(registration_sources) != 1:
+            raise ValueError("Expected one all-person GP practice registration totals download.")
+        registration_source = registration_sources[0]
+    sizes = fetch_registrations(registration_source, month)
+    totals, reviews, names, mapping = appointment_rows(appointment_sources, month)
     icb_index = {code: index for index, (code, _, _) in enumerate(icbs)}
     unknown = set()
     missing = set()
@@ -275,6 +288,45 @@ def read_dashboard(html):
                 names.get((i, m), default_name), overrides.get((i, m), default_icb), *counts
             )
     return metadata["icbs"], records
+
+
+def export_csv(path, html, icbs, records):
+    lookup = re.search(r"\bconst\s+hinByCode\s*=\s*", html)
+    savings = re.search(r"\bconst\s+savingsPerReview\s*=\s*(\d+(?:\.\d+)?)\s*;", html)
+    hin_by_icb = json.JSONDecoder().raw_decode(html, lookup.end())[0] if lookup else None
+    savings_per_review = json.loads(savings.group(1)) if savings else None
+    columns = (
+        "reporting_month", "practice_code", "practice_name",
+        "parent_icb_code", "parent_icb_name", "health_innovation_network",
+        "structured_medication_reviews", "registered_patients", "all_appointments",
+        "reviews_per_100_registered_patients", "reviews_per_100_appointments",
+        "estimated_first_year_medicines_savings_gbp",
+    )
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8-sig", newline="", suffix=".csv.tmp", dir=path.parent, delete=False
+        ) as output:
+            temporary = Path(output.name)
+            writer = csv.writer(output)
+            writer.writerow(columns)
+            for month, practices in sorted(records.items()):
+                reporting_month = month.isoformat()
+                for practice, (name, icb, reviews, patients, appointments) in sorted(practices.items()):
+                    icb_code, icb_name, _ = icbs[icb]
+                    hin = hin_by_icb.get(icb_code, "Unmapped HIN") if hin_by_icb is not None else None
+                    writer.writerow((
+                        reporting_month, practice, name, icb_code, icb_name, hin,
+                        reviews, patients, appointments,
+                        100 * reviews / patients if patients > 0 else None,
+                        100 * reviews / appointments if appointments > 0 else None,
+                        reviews * savings_per_review if savings_per_review is not None else None,
+                    ))
+        temporary.replace(path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+    print(f"Exported {sum(map(len, records.values())):,} practice-month rows to {path}.")
 
 
 def put_number(result, number):
@@ -403,19 +455,43 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("html", nargs="?", type=Path, default=Path(__file__).with_name(DASHBOARD_FILE))
     parser.add_argument("--through", metavar="YYYY-MM", help="Only add months up to and including this month.")
+    parser.add_argument(
+        "--appointments-source", action="append", metavar="ZIP",
+        help="Annex 1 practice-level ZIP path or HTTPS URL for --through. Repeat for multiple ZIPs.",
+    )
+    parser.add_argument(
+        "--registrations-source", metavar="FILE",
+        help="All-person GP practice totals ZIP or CSV path or HTTPS URL for --through.",
+    )
+    parser.add_argument(
+        "--export-csv", type=Path, metavar="FILE",
+        help="Export all practice-month records from the HTML without downloading any data.",
+    )
     args = parser.parse_args()
+    has_sources = bool(args.appointments_source or args.registrations_source)
+    if args.export_csv and (args.through or has_sources):
+        parser.error("Run --export-csv separately from the NHS data refresh.")
+    if has_sources and not args.through:
+        parser.error("Use --through YYYY-MM with explicit NHS release files or URLs.")
     try:
         path = args.html.expanduser().resolve()
         original = path.read_bytes()
         html = original.decode("utf-8-sig")
         icbs, records = read_dashboard(html)
+        if args.export_csv:
+            destination = args.export_csv.expanduser().resolve()
+            if destination == path:
+                raise ValueError("Use a different path for the CSV and the dashboard HTML.")
+            export_csv(destination, html, icbs, records)
+            return 0
         before = max(records)
         limit = date.fromisoformat(args.through + "-01") if args.through else date.today().replace(day=1)
         month = next_month(before)
         while month <= limit:
             print(f"Checking NHS England data for {month_label(month)}...", flush=True)
             try:
-                records[month] = fetch_month(month, icbs)
+                sources = (args.appointments_source, args.registrations_source) if month == limit else ()
+                records[month] = fetch_month(month, icbs, *sources)
             except ReleasePending as pending:
                 print(pending)
                 break
