@@ -6,6 +6,8 @@ Put this script beside Structured_Medication_Reviews_Mockup.html and run:
 Requires Python 3. The script finds missing NHS England releases, checks the
 data, and saves the previous HTML before replacing it. To use direct download
 URLs or local release files, pass the source options with --through YYYY-MM.
+Give both single-year age files to calculate the 65+ population. These files
+also contain all-age registration totals by sex.
 
 To export every practice and month from an existing dashboard, run:
     py .\Refresh_SMR_Dashboard.py index.html --export-csv smr-data.csv
@@ -21,6 +23,7 @@ import sys
 import tempfile
 import zlib
 from collections import defaultdict
+from contextlib import contextmanager
 from datetime import date
 from html.parser import HTMLParser
 from io import BytesIO, TextIOWrapper
@@ -49,6 +52,9 @@ PRACTICE_COLUMNS = {
 REGISTRATION_COLUMNS = {
     "EXTRACT_DATE", "CODE", "TYPE", "AGE", "SEX", "NUMBER_OF_PATIENTS",
 }
+AGE_REGISTRATION_COLUMNS = ("EXTRACT_DATE", "ORG_CODE", "SEX", "AGE", "NUMBER_OF_PATIENTS")
+SINGLE_AGES = {str(age) for age in range(95)} | {"95+"}
+OLDER_AGES = {str(age) for age in range(65, 95)} | {"95+"}
 
 
 class ReleasePending(Exception):
@@ -118,11 +124,8 @@ def resource_links(series, month, label_terms, extensions):
                 urls.append(url)
 
     if not urls:
-        if "annex 1" in label_terms:
-            resource = "Annex 1 practice appointment CSVs"
-        else:
-            resource = "GP practice registration totals"
-        raise ReleasePending(f"The {month_label(month)} {resource} could not be found on the NHS release page.")
+        resource = ", ".join(label_terms)
+        raise ReleasePending(f"No {month_label(month)} download matching {resource} was found on the NHS release page.")
     return urls
 
 
@@ -139,22 +142,77 @@ def registration_rows(reader, month, totals):
         totals[gp] = count
 
 
-def fetch_registrations(url, month):
-    raw = get_bytes(url)
-    totals = {}
-    if urlsplit(url).path.lower().endswith(".csv"):
-        with TextIOWrapper(BytesIO(raw), encoding="utf-8-sig", newline="") as stream:
-            registration_rows(csv.DictReader(stream), month, totals)
-    else:
+@contextmanager
+def registration_csv(source):
+    raw = get_bytes(source)
+    if raw.startswith(b"PK"):
         with ZipFile(BytesIO(raw)) as archive:
             members = [name for name in archive.namelist() if name.lower().endswith(".csv")]
             if len(members) != 1:
-                raise ValueError("Expected one practice totals CSV in the NHS registration ZIP.")
+                raise ValueError("Expected one CSV in the NHS registration ZIP.")
             with archive.open(members[0]) as file, TextIOWrapper(file, encoding="utf-8-sig", newline="") as stream:
-                registration_rows(csv.DictReader(stream), month, totals)
+                yield stream
+    else:
+        with TextIOWrapper(BytesIO(raw), encoding="utf-8-sig", newline="") as stream:
+            yield stream
+
+
+def fetch_registrations(source, month):
+    totals = {}
+    with registration_csv(source) as stream:
+        registration_rows(csv.DictReader(stream), month, totals)
     if not totals:
         raise ValueError(f"The {month_label(month)} registration file has no practice totals.")
     return totals
+
+
+def fetch_age_registrations(source, month, sex):
+    """Read one practice-level release and sum ages 65 to 94 and 95+."""
+    snapshot = month.isoformat()
+    all_ages = {}
+    older_ages = defaultdict(int)
+    seen_older_rows = set()
+    ages_in_file = set()
+    with registration_csv(source) as stream:
+        reader = csv.reader(stream)
+        header = next(reader, ())
+        if not set(AGE_REGISTRATION_COLUMNS).issubset(header):
+            raise ValueError("Expected the NHS GP practice single-year-of-age registration columns.")
+        date_col, gp_col, sex_col, age_col, count_col = (header.index(c) for c in AGE_REGISTRATION_COLUMNS)
+        for row in reader:
+            extract_date, gp, row_sex, age = row[date_col], row[gp_col], row[sex_col], row[age_col]
+            if extract_date != snapshot or row_sex != sex or not gp:
+                raise ValueError(f"Unexpected date, sex or practice in the {month_label(month)} {sex.lower()} age file.")
+            ages_in_file.add(age)
+            if age != "ALL" and age not in OLDER_AGES:
+                continue
+            count = int(row[count_col])
+            if count < 0:
+                raise ValueError(f"Negative registration count for {gp}, age {age}.")
+            if age == "ALL":
+                if gp in all_ages:
+                    raise ValueError(f"Duplicate all-age registration total for {gp}.")
+                all_ages[gp] = count
+            else:
+                key = (gp, age)
+                if key in seen_older_rows:
+                    raise ValueError(f"Duplicate registration count for {gp}, age {age}.")
+                seen_older_rows.add(key)
+                older_ages[gp] += count
+    if ages_in_file != SINGLE_AGES | {"ALL"} or not all_ages:
+        raise ValueError(f"The {month_label(month)} {sex.lower()} file has unexpected single-year age groups.")
+    if any(count > all_ages.get(gp, -1) for gp, count in older_ages.items()):
+        raise ValueError(f"The {month_label(month)} {sex.lower()} age counts exceed an all-age practice total.")
+    return all_ages, dict(older_ages)
+
+
+def age_registration_source(month, sex):
+    urls = resource_links(
+        REGISTRATIONS, month, ("single year of age", f"gp practice-{sex.lower()}s"), {".zip", ".csv"}
+    )
+    if len(urls) != 1:
+        raise ValueError(f"Expected one GP practice single-year age file for {sex.lower()}s.")
+    return urls[0]
 
 
 def appointment_rows(urls, month):
@@ -199,53 +257,61 @@ def appointment_rows(urls, month):
     return appointments, reviews, practice_names, mappings
 
 
-def fetch_month(month, icbs, appointment_sources=None, registration_source=None):
+def fetch_month(
+    month, icbs, appointment_sources=None, registration_source=None,
+    female_age_source=None, male_age_source=None,
+):
     if appointment_sources is None:
         appointment_sources = resource_links(
             APPOINTMENTS, month, ("annex 1", "practice level", "csv"), {".zip"}
         )
-    if registration_source is None:
-        registration_sources = resource_links(
-            REGISTRATIONS, month, ("totals", "gp practice", "all persons"), {".zip", ".csv"}
-        )
-        if len(registration_sources) != 1:
-            raise ValueError("Expected one all-person GP practice registration totals download.")
-        registration_source = registration_sources[0]
-    sizes = fetch_registrations(registration_source, month)
+    if registration_source is None and female_age_source is None and male_age_source is None:
+        female_age_source = age_registration_source(month, "FEMALE")
+        male_age_source = age_registration_source(month, "MALE")
+    sizes = fetch_registrations(registration_source, month) if registration_source else {}
+    aged_65_plus = {}
+    if female_age_source and male_age_source:
+        female, female_older = fetch_age_registrations(female_age_source, month, "FEMALE")
+        male, male_older = fetch_age_registrations(male_age_source, month, "MALE")
+        practices = female.keys() | male.keys()
+        aged_65_plus = {gp: female_older.get(gp, 0) + male_older.get(gp, 0) for gp in practices}
+        if not registration_source:
+            sizes = {gp: female.get(gp, 0) + male.get(gp, 0) for gp in practices}
     totals, reviews, names, mapping = appointment_rows(appointment_sources, month)
     icb_index = {code: index for index, (code, _, _) in enumerate(icbs)}
     unknown = set()
     missing = set()
     results = {}
     for gp, appt_count in totals.items():
-        if gp not in sizes or gp not in mapping or sizes[gp] <= 0:
+        if gp not in sizes or gp not in mapping or sizes[gp] <= 0 or (aged_65_plus and gp not in aged_65_plus):
             missing.add(gp)
             continue
         parent = mapping[gp]
         if parent not in icb_index:
             unknown.add(parent)
             continue
-        results[gp] = (names[gp], icb_index[parent], reviews[gp], sizes[gp], appt_count)
+        older = aged_65_plus.get(gp)
+        if older is not None and older > sizes[gp]:
+            raise ValueError(f"The 65+ population exceeds the total registered population at practice {gp}.")
+        results[gp] = (names[gp], icb_index[parent], reviews[gp], sizes[gp], appt_count, older)
     if unknown:
         codes = ", ".join(sorted(unknown))
         raise ValueError(f"The NHS release includes parent ICB codes outside the dashboard's April 2026 map: {codes}.")
     if missing:
         sample = ", ".join(sorted(missing)[:8])
-        raise ValueError(f"Could not match {len(missing)} practices to both NHS sources, including {sample}.")
+        raise ValueError(f"Could not match {len(missing)} practices across the NHS sources, including {sample}.")
     return results
 
 
 def part_reader(data):
     offset = 0
-    for _ in range(5):
+    while offset < len(data):
         length = struct.unpack_from("<I", data, offset)[0]
         start = offset + 4
         offset = start + length
         if offset > len(data):
             raise ValueError("The HTML data has an incomplete section.")
         yield data[start:offset]
-    if offset != len(data):
-        raise ValueError("The HTML has an unrecognised data format.")
 
 
 def varints(data):
@@ -270,6 +336,8 @@ def read_dashboard(html):
     if not match:
         raise ValueError(f"This HTML does not contain the data from {DASHBOARD_FILE}.")
     parts = list(part_reader(zlib.decompress(base64.b64decode(match.group(1)))))
+    if len(parts) not in (5, 6):
+        raise ValueError("The HTML has an unrecognised data format.")
     metadata = json.loads(parts[0])
     months = [date.fromisoformat(value) for value in metadata["months"]]
     records = {month: {} for month in months}
@@ -278,14 +346,15 @@ def read_dashboard(html):
     overrides = {(i, m): icb for i, m, icb in metadata["icbOverrides"]}
     for i, (code, default_name, default_icb) in enumerate(metadata["practices"]):
         mask = next(masks)
-        counts = [0, 0, 0]
+        counts = [0] * len(columns)
         for m, month in enumerate(months):
             if not mask & (1 << m):
                 continue
             for c, column in enumerate(columns):
                 counts[c] += unzigzag(next(column))
             records[month][code] = (
-                names.get((i, m), default_name), overrides.get((i, m), default_icb), *counts
+                names.get((i, m), default_name), overrides.get((i, m), default_icb), *counts[:3],
+                counts[3] - 1 if len(counts) == 4 and counts[3] else None,
             )
     return metadata["icbs"], records
 
@@ -301,6 +370,7 @@ def export_csv(path, html, icbs, records):
         "structured_medication_reviews", "registered_patients", "all_appointments",
         "reviews_per_100_registered_patients", "reviews_per_100_appointments",
         "estimated_first_year_medicines_savings_gbp",
+        "registered_patients_65_plus", "reviews_per_100_registered_patients_65_plus",
     )
     temporary = None
     try:
@@ -312,7 +382,7 @@ def export_csv(path, html, icbs, records):
             writer.writerow(columns)
             for month, practices in sorted(records.items()):
                 reporting_month = month.isoformat()
-                for practice, (name, icb, reviews, patients, appointments) in sorted(practices.items()):
+                for practice, (name, icb, reviews, patients, appointments, patients_65_plus) in sorted(practices.items()):
                     icb_code, icb_name, _ = icbs[icb]
                     hin = hin_by_icb.get(icb_code, "Unmapped HIN") if hin_by_icb is not None else None
                     writer.writerow((
@@ -321,6 +391,7 @@ def export_csv(path, html, icbs, records):
                         100 * reviews / patients if patients > 0 else None,
                         100 * reviews / appointments if appointments > 0 else None,
                         reviews * savings_per_review if savings_per_review is not None else None,
+                        patients_65_plus, 100 * reviews / patients_65_plus if patients_65_plus else None,
                     ))
         temporary.replace(path)
     finally:
@@ -350,17 +421,19 @@ def pack_dashboard(icbs, records):
         "practiceNames": [],
     }
     masks = bytearray()
-    columns = [bytearray() for _ in range(3)]
+    columns = [bytearray() for _ in range(4)]
     for i, (code, series) in enumerate(sorted(by_practice.items())):
         latest_name, latest_icb, *_ = series[-1][1]
         metadata["practices"].append([code, latest_name, latest_icb])
         put_number(masks, sum(1 << m for m, _ in series))
-        previous = [0, 0, 0]
-        for m, (name, icb, *counts) in series:
+        previous = [0, 0, 0, 0]
+        for m, (name, icb, reviews, registered, appointments, patients_65_plus) in series:
             if icb != latest_icb:
                 metadata["icbOverrides"].append([i, m, icb])
             if name != latest_name:
                 metadata["practiceNames"].append([i, m, name])
+            # Zero in the fourth column marks a missing denominator. A valid zero is one.
+            counts = [reviews, registered, appointments, 0 if patients_65_plus is None else patients_65_plus + 1]
             for c, value in enumerate(counts):
                 delta = value - previous[c]
                 put_number(columns[c], delta * 2 if delta >= 0 else -delta * 2 - 1)
@@ -461,14 +534,25 @@ def main():
     )
     parser.add_argument(
         "--registrations-source", metavar="FILE",
-        help="All-person GP practice totals ZIP or CSV path or HTTPS URL for --through.",
+        help="Optional all-person GP practice totals ZIP or CSV for --through.",
+    )
+    parser.add_argument(
+        "--female-age-source", metavar="FILE",
+        help="GP practice female single-year-of-age ZIP or CSV path or HTTPS URL for --through.",
+    )
+    parser.add_argument(
+        "--male-age-source", metavar="FILE",
+        help="GP practice male single-year-of-age ZIP or CSV path or HTTPS URL for --through.",
     )
     parser.add_argument(
         "--export-csv", type=Path, metavar="FILE",
         help="Export all practice-month records from the HTML without downloading any data.",
     )
     args = parser.parse_args()
-    has_sources = bool(args.appointments_source or args.registrations_source)
+    sources = (args.appointments_source, args.registrations_source, args.female_age_source, args.male_age_source)
+    has_sources = any(sources)
+    if bool(args.female_age_source) != bool(args.male_age_source):
+        parser.error("Supply both --female-age-source and --male-age-source.")
     if args.export_csv and (args.through or has_sources):
         parser.error("Run --export-csv separately from the NHS data refresh.")
     if has_sources and not args.through:
@@ -490,8 +574,7 @@ def main():
         while month <= limit:
             print(f"Checking NHS England data for {month_label(month)}...", flush=True)
             try:
-                sources = (args.appointments_source, args.registrations_source) if month == limit else ()
-                records[month] = fetch_month(month, icbs, *sources)
+                records[month] = fetch_month(month, icbs, *(sources if month == limit else ()))
             except ReleasePending as pending:
                 print(pending)
                 break
@@ -506,7 +589,7 @@ def main():
             raise ValueError("The rebuilt HTML did not pass its data check.")
         save_refresh(path, original, new_html, before)
         return 0
-    except (OSError, URLError, BadZipFile, ValueError, KeyError, StopIteration, struct.error, zlib.error) as error:
+    except (OSError, URLError, BadZipFile, ValueError, KeyError, IndexError, StopIteration, struct.error, zlib.error) as error:
         print(f"Refresh could not finish: {error}", file=sys.stderr)
         return 1
 
