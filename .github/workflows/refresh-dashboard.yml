@@ -3,7 +3,10 @@ name: Refresh dashboard
 on:
   push:
     branches: [main]
-    paths: [index.html]
+    paths:
+      - index.html
+      - Refresh_SMR_Dashboard.py
+      - .github/workflows/refresh-dashboard.yml
   workflow_dispatch:
     inputs:
       refresh_nhs:
@@ -27,22 +30,22 @@ on:
         type: string
         default: "https://files.digital.nhs.uk/BB/300EED/gp-reg-pat-prac-sing-age-male.zip"
 
-permissions:
-  contents: write
-  pages: write
-  id-token: write
-
 concurrency:
   group: pages
   cancel-in-progress: false
 
 jobs:
-  refresh-and-deploy:
+  build:
+    name: Build and upload dashboard
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
+    permissions:
+      contents: write
+      pages: read
+    env:
+      PAGES_ARTIFACT_NAME: github-pages-${{ github.run_attempt }}
+    outputs:
+      pages_artifact: ${{ env.PAGES_ARTIFACT_NAME }}
 
     steps:
       - uses: actions/checkout@v6
@@ -53,7 +56,7 @@ jobs:
         with:
           python-version: "3.12"
 
-      - uses: actions/configure-pages@v5
+      - uses: actions/configure-pages@v6
 
       - name: Refresh NHS data
         if: github.event_name == 'workflow_dispatch' && inputs.refresh_nhs
@@ -88,10 +91,29 @@ jobs:
             git push origin HEAD:main
           fi
 
-      - uses: actions/upload-pages-artifact@v4
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v5
         with:
+          name: ${{ env.PAGES_ARTIFACT_NAME }}
           path: _site
+
+  deploy:
+    name: Deploy to GitHub Pages
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      # The Pages artifact lookup can lag behind a completed upload.
+      - name: Allow the Pages artifact to become visible
+        run: sleep 60
 
       - name: Deploy to GitHub Pages
         id: deployment
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@v5
+        with:
+          artifact_name: ${{ needs.build.outputs.pages_artifact }}
