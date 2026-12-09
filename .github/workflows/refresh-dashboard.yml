@@ -18,10 +18,14 @@ on:
         description: NHS Annex 1 practice-level appointments ZIP URL
         type: string
         default: "https://files.digital.nhs.uk/83/F0D40D/Practice_Level_Crosstab_Oct_26.zip"
-      registrations_zip_url:
-        description: NHS all-person GP practice registration totals ZIP URL
+      female_age_url:
+        description: NHS GP practice female single-year-of-age ZIP or CSV URL
         type: string
-        default: "https://files.digital.nhs.uk/FB/7851F6/gp-reg-pat-prac-all.zip"
+        default: "https://files.digital.nhs.uk/B4/E6A126/gp-reg-pat-prac-sing-age-female.zip"
+      male_age_url:
+        description: NHS GP practice male single-year-of-age ZIP or CSV URL
+        type: string
+        default: "https://files.digital.nhs.uk/BB/300EED/gp-reg-pat-prac-sing-age-male.zip"
 
 permissions:
   contents: write
@@ -56,12 +60,14 @@ jobs:
         env:
           REPORTING_MONTH: ${{ inputs.reporting_month }}
           APPOINTMENTS_ZIP_URL: ${{ inputs.appointments_zip_url }}
-          REGISTRATIONS_ZIP_URL: ${{ inputs.registrations_zip_url }}
+          FEMALE_AGE_URL: ${{ inputs.female_age_url }}
+          MALE_AGE_URL: ${{ inputs.male_age_url }}
         run: |
           python Refresh_SMR_Dashboard.py index.html \
             --through "$REPORTING_MONTH" \
             --appointments-source "$APPOINTMENTS_ZIP_URL" \
-            --registrations-source "$REGISTRATIONS_ZIP_URL"
+            --female-age-source "$FEMALE_AGE_URL" \
+            --male-age-source "$MALE_AGE_URL"
 
       - name: Prepare the dashboard and CSV
         run: |
